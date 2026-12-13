@@ -37,6 +37,15 @@ Known traps, found by probing:
   trim unless the user picks the car's (Configure -> Vehicle image). The
   option-name service lists each model's upholstery as ``optionType``
   ``fabric``, codes ``F`` plus four (``FMAMU``), sent with the other options.
+* A car changed since the factory (a black grille fitted later, other wheels)
+  is drawn as it is from the codes the user adds and removes per car
+  (:func:`apply_overrides`, read from ``bavariandata_overrides.json`` by
+  :func:`overrides_from_file`): the same ``P``/``S``/``F`` codes as the factory
+  ones, and dealer accessories (``EI0028MX``) in a parameter of their own,
+  ``accessories``, as the configurator page sends it. An accessory wheel shows
+  only once the factory rim's code is removed, otherwise BMW keeps drawing the
+  factory rim; a code the model has no drawing for silently draws a default
+  part instead of failing.
 * Option names exist only in the language of the market that sells the model
   (German for Germany and Austria, French for France); other markets use other
   model codes, so a German-market car has no English names. A market can also
@@ -65,7 +74,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, replace
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from urllib.parse import urlencode
 
@@ -102,6 +111,11 @@ _BRANDS = {
 _SETTINGS_RE = re.compile(r"settings\.([0-9a-f]{6,})\.json")
 # An upholstery option: ``F`` and the four-character trim code (``FMAMU``).
 _UPHOLSTERY_RE = re.compile(r"F[0-9A-Z]{4}")
+# Any option code a user can add or remove: paint ``P``, equipment ``S``,
+# upholstery ``F``, each with four letters or digits (``S07M9``).
+_OPTION_CODE_RE = re.compile(r"[PSF][0-9A-Z]{4}")
+# A dealer accessory's ID, as the configurator lists it (``EI0028MX``).
+_ACCESSORY_RE = re.compile(r"[0-9A-Z]{6,12}")
 # How long the Upholstery screen waits for a model's list before offering none.
 UPHOLSTERY_TIMEOUT = 20
 _SPIN = "walkaround-360"
@@ -164,6 +178,9 @@ class CarSpec:
     model: str
     options: tuple[str, ...]
     effect_date: str  # YYYYMMDD
+    # Dealer accessories the user added (``EI0028MX``), sent as their own
+    # parameter on the spins; the car's basic data has none.
+    accessories: tuple[str, ...] = ()
 
     @property
     def iso_date(self) -> str:
@@ -211,6 +228,62 @@ def spec_from_basic_data(raw: Mapping[str, Any], upholstery: str | None = None) 
             options.append(f"S{code}")
     # Once each, in the car's order (the equipment list shows them that way).
     return CarSpec(site, brands, model, tuple(dict.fromkeys(options)), "".join(date.groups()))
+
+
+class OptionOverrides(NamedTuple):
+    """What the user changed about a car since the factory: codes to add and remove, accessories."""
+
+    add: tuple[str, ...] = ()
+    remove: tuple[str, ...] = ()
+    accessories: tuple[str, ...] = ()
+
+
+def apply_overrides(
+    spec: CarSpec,
+    add: Sequence[str] = (),
+    remove: Sequence[str] = (),
+    accessories: Sequence[str] = (),
+) -> CarSpec:
+    """``spec`` with the user's changes: ``remove`` first, then ``add``, then the accessories.
+
+    The car's own order is kept and added codes follow it, once each, so a code
+    both removed and added stays. Anything that isn't a code is ignored, as in
+    :func:`spec_from_basic_data`.
+    """
+
+    def clean(codes: Sequence[str], pattern: re.Pattern[str]) -> list[str]:
+        found = (str(code).strip().upper() for code in codes)
+        return [code for code in found if pattern.fullmatch(code)]
+
+    gone = set(clean(remove, _OPTION_CODE_RE))
+    kept = [code for code in spec.options if code not in gone]
+    options = tuple(dict.fromkeys([*kept, *clean(add, _OPTION_CODE_RE)]))
+    extra = clean(accessories, _ACCESSORY_RE)
+    return replace(
+        spec, options=options, accessories=tuple(dict.fromkeys([*spec.accessories, *extra]))
+    )
+
+
+def overrides_from_file(data: Any, vin: str) -> OptionOverrides | None:
+    """The car's changes from ``bavariandata_overrides.json``, or ``None`` for none.
+
+    The file maps a VIN to its changes, each a list of codes, all optional::
+
+        {"VIN": {"add": ["S07M9"], "remove": ["S01PL"], "accessories": ["EI0028MX"]}}
+
+    Anything else is ignored.
+    """
+
+    car = data.get(vin) if isinstance(data, Mapping) else None
+    if not isinstance(car, Mapping):
+        return None
+
+    def codes(key: str) -> tuple[str, ...]:
+        value = car.get(key)
+        return tuple(str(code) for code in value) if isinstance(value, list) else ()
+
+    overrides = OptionOverrides(codes("add"), codes("remove"), codes("accessories"))
+    return overrides if any(overrides) else None
 
 
 def settings_path(page_html: str) -> str | None:
@@ -499,6 +572,7 @@ async def async_render(
     languages: Sequence[str] = (),
     extras: bool = True,
     upholstery: str | None = None,
+    overrides: OptionOverrides | None = None,
 ) -> Render:
     """Fetch everything for one car: spins, interior, top view, equipment, option pictures.
 
@@ -511,9 +585,13 @@ async def async_render(
     stops after the plain turntable (about 5 s rather than about a minute), for
     a settings screen that shouldn't keep the user waiting. ``upholstery`` is
     the code the user picked for the car; without it BMW draws its default.
+    ``overrides`` are the user's changes to the factory build
+    (:func:`apply_overrides`); the pictures and the equipment list follow them.
     """
 
     spec = spec_from_basic_data(raw_basic_data, upholstery)
+    if overrides is not None:
+        spec = apply_overrides(spec, *overrides)
     found = settings or await async_fetch_settings(session, spec.site)
     fetch = _Fetch(session, spec, found["cosy"], run_sync)
     for brand in spec.brands:
@@ -585,6 +663,9 @@ class _Fetch:
         """The image service's links for one collection, or ``None`` if it has none."""
 
         cosy, spec = self.cosy, self.spec
+        if endpoint == "dynamic-images" and spec.accessories:
+            # As the configurator page sends them: a list of their own.
+            extra = (*extra, ("accessories", ",".join(spec.accessories)))
         url = (
             f"{cosy['base_url']}/image-urls/{endpoint}/mandators/{cosy['mandator']}"
             f"/collections/{collection}/brands/{brand}/models/{spec.model}?{self._query(*extra)}"

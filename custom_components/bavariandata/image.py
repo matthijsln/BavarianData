@@ -23,6 +23,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import re
 from contextlib import AsyncExitStack
@@ -44,7 +45,7 @@ from homeassistant.helpers.storage import Store
 from homeassistant.util import dt as dt_util
 
 from .api import CardataApiError, async_get_vehicle_image
-from .configurator import async_render
+from .configurator import OptionOverrides, async_render, overrides_from_file
 from .configurator_images import OPTION_COLUMNS, ConfiguratorError
 from .const import (
     DEFAULT_IMAGE_SOURCE,
@@ -62,6 +63,10 @@ from .rest import CardataQuotaError
 from .vehicle_options import upholstery_for
 
 _LOGGER = logging.getLogger(__name__)
+
+# In the config folder: a car's changes since the factory, for the configurator
+# picture (configurator.overrides_from_file has the format). Not in the UI yet.
+OVERRIDES_FILE = "bavariandata_overrides.json"
 
 PARALLEL_UPDATES = 0
 
@@ -179,6 +184,8 @@ async def async_refresh_configurator_render(
     view, equipment names; about a minute) then runs in the background. Spends
     no CarData quota. The car's upholstery comes from ``options``, which the
     settings screen passes before it saves them; otherwise from the entry's.
+    Changes since the factory come from ``bavariandata_overrides.json`` in the
+    config folder (:func:`configurator.overrides_from_file`), read each time.
     Returns ``None`` on success, otherwise the :class:`ConfiguratorError`
     reason (``unsupported``, ``no_data``, ``unavailable``, ``no_render``) so the
     settings screen can say why.
@@ -192,6 +199,9 @@ async def async_refresh_configurator_render(
         entry = hass.config_entries.async_get_entry(runtime.coordinator.entry_id)
         options = entry.options if entry is not None else {}
     forgotten = _forgotten(hass).get(vin, 0)
+    overrides = await hass.async_add_executor_job(
+        _load_overrides, hass.config.path(OVERRIDES_FILE), vin
+    )
     try:
         render = await async_render(
             runtime.session,
@@ -200,6 +210,7 @@ async def async_refresh_configurator_render(
             languages=(hass.config.language,),
             extras=full,
             upholstery=upholstery_for(options, vin),
+            overrides=overrides,
         )
     except ConfiguratorError as err:
         _LOGGER.warning("Configurator picture for %s failed: %s", mask_vin(vin), err)
@@ -293,6 +304,23 @@ def _render_lock(hass: HomeAssistant, vin: str) -> asyncio.Lock:
 
 def _forgotten(hass: HomeAssistant) -> dict[str, int]:
     return cast(dict[str, int], _domain_data(hass).setdefault(_RENDER_FORGOTTEN_KEY, {}))
+
+
+def _load_overrides(path: str, vin: str) -> OptionOverrides | None:
+    """The car's changes since the factory from the overrides file, if there is one."""
+
+    try:
+        with open(path, encoding="utf-8") as file:
+            data = json.load(file)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as err:
+        _LOGGER.warning("%s unreadable, drawing the car as built: %s", OVERRIDES_FILE, err)
+        return None
+    overrides = overrides_from_file(data, vin)
+    if overrides is not None:
+        _LOGGER.info("Configurator picture for %s with changes: %s", mask_vin(vin), overrides)
+    return overrides
 
 
 def async_schedule_full_render(hass: HomeAssistant, runtime: Any, vin: str) -> None:
